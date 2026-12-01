@@ -2,11 +2,15 @@
 //! endpoints the official app uses: the public Web API's quota for this client ID is shared
 //! by every third-party player and permanently exhausted.
 
+mod edit;
+
+pub use edit::nth_position;
+
 use std::sync::Arc;
 
 use futures_util::stream::{self, StreamExt};
 use serde_json::Value;
-use tokio::sync::OnceCell;
+use tokio::sync::{Mutex, OnceCell};
 
 use crate::auth::Auth;
 
@@ -87,11 +91,13 @@ pub struct Library {
     http: reqwest::Client,
     auth: Arc<Auth>,
     username: OnceCell<String>,
+    /// Held while changing the library: Spotify rejects changes that overlap.
+    edits: Mutex<()>,
 }
 
 impl Library {
     pub fn new(http: reqwest::Client, auth: Arc<Auth>) -> Library {
-        Library { http, auth, username: OnceCell::new() }
+        Library { http, auth, username: OnceCell::new(), edits: Mutex::new(()) }
     }
 
     async fn get(&self, path_or_url: &str) -> Result<Value, String> {
@@ -298,6 +304,9 @@ impl Library {
             let page = self.post("/collection/v2/paging", body).await?;
             for it in page["items"].as_array().into_iter().flatten() {
                 let Some(uri) = it["uri"].as_str().filter(|u| u.starts_with(kind)) else { continue };
+                if it["is_removed"].as_bool() == Some(true) {
+                    continue;
+                }
                 let added = it["added_at"].as_str().and_then(|a| a.parse().ok()).unwrap_or(0);
                 items.push((added, uri.to_string()));
             }

@@ -36,6 +36,13 @@ What's new in each version, and checksums, are on the [Releases](https://github.
 - Filter the sidebar by name, and show only playlists **by you** or **by others**
 - Right-click a playlist, album or artist to pin it to the top of its tab
 
+### Manage your library
+
+- Add a song to a playlist with the **+** on its row or in the player bar, or by right-clicking it
+- Remove songs from your own playlists, and like or unlike any song
+- Create, rename and delete playlists
+- Save albums and follow artists from their pages
+
 ### Sort your songs
 
 - Every playlist and Liked Songs has its own sort button: playlist order, recently added, oldest added, title, artist or album

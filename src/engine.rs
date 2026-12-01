@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
 use crate::auth::Auth;
-use crate::library::{LIKED_SONGS, Library, Named, Playlist, Track};
+use crate::library::{self, LIKED_SONGS, Library, Named, Playlist, Track};
 use crate::prefs::{self, Prefs};
 use crate::soloist::{self, Soloist};
 use crate::songs::{self, SongSort};
@@ -60,6 +60,20 @@ pub enum Cmd {
     SavePrefs(Prefs),
     ClearCache,
     RedownloadPlayer,
+    /// Find out whether a song is liked, an album saved or an artist followed.
+    NeedSaved(String),
+    /// Like a song, save an album or follow an artist, or undo that.
+    SetSaved(String, bool),
+    /// Add a song (second) to a playlist (first).
+    AddToPlaylist(String, String),
+    /// Take the song at this position off the open playlist; the URI guards against the list
+    /// having changed since.
+    RemoveSong(usize, String),
+    /// Make a playlist with this name, with a first song if one is given.
+    CreatePlaylist(String, Option<String>),
+    RenamePlaylist(String, String),
+    /// Delete the user's own playlist, or stop following someone else's.
+    RemovePlaylist(String),
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -148,6 +162,12 @@ pub struct State {
     pub auth: AuthState,
     pub audio: Audio,
     pub error: Option<String>,
+    /// What the last library change did, and when.
+    pub notice: Option<(String, Instant)>,
+    /// Whether songs are liked, albums saved and artists followed, for those asked about since
+    /// the open page changed.
+    pub saved: HashMap<String, bool>,
+    saved_requested: HashSet<String>,
     pub playlists: Vec<Playlist>,
     /// Saved albums and followed artists, loaded the first time their tab is opened.
     pub albums: Option<Vec<String>>,
@@ -186,6 +206,44 @@ pub struct State {
 }
 
 impl State {
+    fn new(volume: u8) -> State {
+        State {
+            auth: AuthState::Starting,
+            audio: Audio::NotSetUp,
+            error: None,
+            notice: None,
+            saved: HashMap::new(),
+            saved_requested: HashSet::new(),
+            playlists: Vec::new(),
+            albums: None,
+            artists: None,
+            names: HashMap::new(),
+            names_requested: HashSet::new(),
+            new_thumbs: Vec::new(),
+            view: View::Empty,
+            title: String::new(),
+            list: Vec::new(),
+            song_sort: SongSort::Playlist,
+            sort_progress: None,
+            page: Page::default(),
+            tab: Tab::Songs,
+            can_go_back: false,
+            loading: false,
+            details: HashMap::new(),
+            requested: HashSet::new(),
+            queue: Vec::new(),
+            index: None,
+            playing: false,
+            pos_ms: 0,
+            pos_at: Instant::now(),
+            volume,
+            shuffle: false,
+            repeat: Repeat::Off,
+            original: Vec::new(),
+            art: None,
+        }
+    }
+
     pub fn current_uri(&self) -> Option<&str> {
         self.queue.get(self.index?).map(String::as_str)
     }
@@ -229,6 +287,115 @@ impl State {
             self.index = current.and_then(|c| self.queue.iter().position(|u| *u == c)).or(self.index.map(|_| 0));
         }
         self.list = list;
+    }
+
+    /// Puts a song that was just added where the open list's sort has it.
+    fn insert_song(&mut self, uri: String) {
+        let newest_first = match self.song_sort {
+            SongSort::Newest => true,
+            // Liked Songs lists the latest first.
+            SongSort::Playlist => self.view == View::Liked,
+            _ => false,
+        };
+        let mut list = self.list.clone();
+        list.insert(if newest_first { 0 } else { list.len() }, uri);
+        self.show_order(list);
+        self.save_custom_order();
+    }
+
+    /// Takes a song off the open list, and out of the queue if that's playing through it. The
+    /// song that's playing stays in the queue, so Next carries on from where it was.
+    fn drop_song(&mut self, pos: usize) {
+        if pos >= self.list.len() {
+            return;
+        }
+        let shuffled_from_list = !self.original.is_empty() && self.original == self.list;
+        // The queue follows the list if they match, perhaps apart from a playing song that was
+        // taken off it earlier.
+        let extra = self.index.filter(|&i| {
+            self.queue.len() == self.list.len() + 1
+                && self.queue.iter().enumerate().filter(|(q, _)| *q != i).map(|(_, u)| u).eq(&self.list)
+        });
+        let in_order = !self.shuffle && (self.queue == self.list || extra.is_some());
+        let uri = self.list.remove(pos);
+        let queued = if shuffled_from_list {
+            let current = self.index;
+            self.queue.iter().enumerate().position(|(q, u)| *u == uri && Some(q) != current)
+        } else if in_order {
+            let q = if extra.is_some_and(|i| pos >= i) { pos + 1 } else { pos };
+            (Some(q) != self.index).then_some(q)
+        } else {
+            None
+        };
+        if let Some(q) = queued {
+            self.queue.remove(q);
+            self.index = self.index.map(|i| if q < i { i - 1 } else { i });
+        }
+        if shuffled_from_list && (queued.is_some() || !self.queue.contains(&uri)) {
+            self.original.remove(pos);
+        }
+        self.save_custom_order();
+    }
+
+    fn save_custom_order(&self) {
+        if self.song_sort == SongSort::Custom
+            && let Some(uri) = self.view.sortable_uri()
+        {
+            songs::save_order(uri, &self.list);
+        }
+    }
+
+    /// Shows what a like, save or follow changed.
+    fn apply_saved(&mut self, uri: &str, saved: bool) {
+        self.saved.insert(uri.to_string(), saved);
+        let library = if uri.starts_with("spotify:album:") {
+            self.albums.as_mut()
+        } else if uri.starts_with("spotify:artist:") {
+            self.artists.as_mut()
+        } else {
+            if self.view == View::Liked && !self.loading {
+                if !saved {
+                    while let Some(pos) = self.list.iter().position(|u| u == uri) {
+                        self.drop_song(pos);
+                    }
+                } else if !self.list.iter().any(|u| u == uri) {
+                    self.insert_song(uri.to_string());
+                }
+            }
+            None
+        };
+        if let Some(library) = library {
+            library.retain(|u| u != uri);
+            if saved {
+                library.insert(0, uri.to_string());
+            }
+        }
+    }
+
+    fn song_added(&mut self, playlist: &str, uri: String) {
+        if let Some(p) = self.playlists.iter_mut().find(|p| p.uri == playlist) {
+            p.songs += 1;
+        }
+        // A list that's still loading brings the song along by itself.
+        if matches!(&self.view, View::Playlist(open) if open == playlist) && !self.loading {
+            self.insert_song(uri);
+        }
+    }
+
+    fn song_removed(&mut self, playlist: &str, uri: &str, nth: usize) {
+        if let Some(p) = self.playlists.iter_mut().find(|p| p.uri == playlist) {
+            p.songs = p.songs.saturating_sub(1);
+        }
+        if matches!(&self.view, View::Playlist(open) if open == playlist)
+            && !self.loading
+            && let Some(pos) = library::nth_position(&self.list, uri, nth)
+        {
+            self.drop_song(pos);
+        }
+    }
+
+    fn playlist_name(&self, uri: &str) -> String {
+        self.playlists.iter().find(|p| p.uri == uri).map_or("the playlist".into(), |p| p.name.clone())
     }
 
     /// Forgets details and names nothing open refers to, once there are too many of them.
@@ -276,38 +443,7 @@ impl Shared {
 }
 
 pub fn start(ctx: egui::Context) -> (mpsc::UnboundedSender<Cmd>, Arc<Mutex<State>>) {
-    let state = Arc::new(Mutex::new(State {
-        auth: AuthState::Starting,
-        audio: Audio::NotSetUp,
-        error: None,
-        playlists: Vec::new(),
-        albums: None,
-        artists: None,
-        names: HashMap::new(),
-        names_requested: HashSet::new(),
-        new_thumbs: Vec::new(),
-        view: View::Empty,
-        title: String::new(),
-        list: Vec::new(),
-        song_sort: SongSort::Playlist,
-        sort_progress: None,
-        page: Page::default(),
-        tab: Tab::Songs,
-        can_go_back: false,
-        loading: false,
-        details: HashMap::new(),
-        requested: HashSet::new(),
-        queue: Vec::new(),
-        index: None,
-        playing: false,
-        pos_ms: 0,
-        pos_at: Instant::now(),
-        volume: Prefs::load().default_volume,
-        shuffle: false,
-        repeat: Repeat::Off,
-        original: Vec::new(),
-        art: None,
-    }));
+    let state = Arc::new(Mutex::new(State::new(Prefs::load().default_volume)));
     let (tx, rx) = mpsc::unbounded_channel();
     let shared = Shared { state: state.clone(), ctx };
     std::thread::spawn(move || {
@@ -406,6 +542,9 @@ impl Engine {
                 s.index = None;
                 s.playing = false;
                 s.art = None;
+                s.notice = None;
+                s.saved.clear();
+                s.saved_requested.clear();
             });
         }
     }
@@ -648,12 +787,158 @@ impl Engine {
                     self.load_songs(view.clone(), SongSort::Custom, None);
                 }
             }
+            Cmd::NeedSaved(uri) => {
+                if !self.shared.state.lock().unwrap().saved_requested.insert(uri.clone()) {
+                    return;
+                }
+                let (lib, sh) = (self.lib.clone(), self.shared.clone());
+                tokio::spawn(async move {
+                    // A failed check isn't retried until the page changes.
+                    match lib.is_saved(&uri).await {
+                        Ok(saved) => sh.update(|s| {
+                            s.saved.insert(uri, saved);
+                        }),
+                        Err(e) => log::warn!("couldn't check the library: {e}"),
+                    }
+                });
+            }
+            Cmd::SetSaved(uri, saved) => {
+                let lib = self.lib.clone();
+                let done = match (uri.split(':').nth(1), saved) {
+                    (Some("album"), true) => "Saved to your albums",
+                    (Some("album"), false) => "Removed from your albums",
+                    (Some("artist"), true) => "Following",
+                    (Some("artist"), false) => "Unfollowed",
+                    (_, true) => "Saved to Liked Songs",
+                    (_, false) => "Removed from Liked Songs",
+                };
+                self.change_library("Couldn't update your library", async move {
+                    lib.set_saved(&uri, saved).await?;
+                    Ok(move |s: &mut State| {
+                        s.apply_saved(&uri, saved);
+                        done.to_string()
+                    })
+                });
+            }
+            Cmd::AddToPlaylist(playlist, track) => {
+                let lib = self.lib.clone();
+                self.change_library("Couldn't add the song", async move {
+                    let added = lib.add_to_playlist(&playlist, &track).await?;
+                    Ok(move |s: &mut State| {
+                        let name = s.playlist_name(&playlist);
+                        if !added {
+                            return format!("Already in {name}");
+                        }
+                        s.song_added(&playlist, track);
+                        format!("Added to {name}")
+                    })
+                });
+            }
+            Cmd::RemoveSong(pos, track) => {
+                let found = {
+                    let s = self.shared.state.lock().unwrap();
+                    match &s.view {
+                        View::Playlist(playlist) if s.list.get(pos) == Some(&track) => {
+                            Some((playlist.clone(), s.list[..pos].iter().filter(|u| **u == track).count()))
+                        }
+                        _ => None,
+                    }
+                };
+                let Some((playlist, nth)) = found else { return };
+                let lib = self.lib.clone();
+                self.change_library("Couldn't remove the song", async move {
+                    lib.remove_from_playlist(&playlist, &track, nth).await?;
+                    Ok(move |s: &mut State| {
+                        s.song_removed(&playlist, &track, nth);
+                        format!("Removed from {}", s.playlist_name(&playlist))
+                    })
+                });
+            }
+            Cmd::CreatePlaylist(name, song) => {
+                let lib = self.lib.clone();
+                self.change_library("Couldn't create the playlist", async move {
+                    let uri = lib.create_playlist(&name).await?;
+                    // The playlist exists now, so show it even if adding the song fails.
+                    let added = match &song {
+                        Some(song) => Some(lib.add_to_playlist(&uri, song).await),
+                        None => None,
+                    };
+                    Ok(move |s: &mut State| {
+                        let songs = u32::from(matches!(added, Some(Ok(_))));
+                        let playlist = Playlist { uri, name: name.clone(), songs, mine: true, thumb_url: None };
+                        s.playlists.insert(0, playlist);
+                        if let Some(Err(e)) = added {
+                            s.error = Some(format!("Couldn't add the song: {e}"));
+                        }
+                        format!("Created {name}")
+                    })
+                });
+            }
+            Cmd::RenamePlaylist(uri, name) => {
+                let lib = self.lib.clone();
+                self.change_library("Couldn't rename the playlist", async move {
+                    lib.rename_playlist(&uri, &name).await?;
+                    Ok(move |s: &mut State| {
+                        if let Some(p) = s.playlists.iter_mut().find(|p| p.uri == uri) {
+                            p.name = name.clone();
+                        }
+                        if matches!(&s.view, View::Playlist(open) if *open == uri) {
+                            s.title = name.clone();
+                        }
+                        format!("Renamed to {name}")
+                    })
+                });
+            }
+            Cmd::RemovePlaylist(uri) => {
+                let lib = self.lib.clone();
+                self.change_library("Couldn't remove the playlist", async move {
+                    lib.remove_playlist(&uri).await?;
+                    Ok(move |s: &mut State| {
+                        let name = s.playlist_name(&uri);
+                        s.playlists.retain(|p| p.uri != uri);
+                        songs::forget_order(&uri);
+                        if matches!(&s.view, View::Playlist(open) if *open == uri) {
+                            s.view = View::Empty;
+                            s.list.clear();
+                            s.loading = false;
+                            s.sort_progress = None;
+                        }
+                        format!("Removed {name}")
+                    })
+                });
+            }
             Cmd::Seek(ms) => self.seek(ms),
             Cmd::Volume(v) => {
                 self.send(json!({ "command": "set_volume", "volume": v }));
                 self.shared.update(|s| s.volume = v);
             }
         }
+    }
+
+    /// Runs a change to the library in the background. Once Spotify has accepted it, the
+    /// change returns a function that shows it and says what happened. The lists aren't
+    /// fetched again: right after a change Spotify can still answer with the old ones.
+    fn change_library<A>(&self, failed: &'static str, change: impl Future<Output = Result<A, String>> + Send + 'static)
+    where
+        A: FnOnce(&mut State) -> String + Send + 'static,
+    {
+        let sh = self.shared.clone();
+        sh.update(|s| {
+            s.error = None;
+            s.notice = None;
+        });
+        tokio::spawn(async move {
+            match change.await {
+                Ok(apply) => sh.update(|s| {
+                    // Signed out while waiting.
+                    if s.auth == AuthState::Ready {
+                        let done = apply(s);
+                        s.notice = Some((done, Instant::now()));
+                    }
+                }),
+                Err(e) => sh.update(|s| s.error = Some(format!("{failed}: {e}"))),
+            }
+        });
     }
 
     /// Soloist loops a single song itself; repeating the list is handled by our queue.
@@ -931,6 +1216,10 @@ impl Engine {
             s.page = Page::default();
             s.loading = true;
             s.error = None;
+            s.notice = None;
+            // Ask again on the new page, in case something changed in another Spotify app.
+            s.saved.clear();
+            s.saved_requested.clear();
         });
         let lib = self.lib.clone();
         match view.clone() {
@@ -1361,6 +1650,62 @@ mod tests {
     #[test]
     fn the_current_song_is_not_a_change() {
         assert_eq!(what_changed(&queue(), Some(1), "b", true, true, true), Change::Nothing);
+    }
+
+    fn playing(list: &[&str], index: usize) -> State {
+        let list: Vec<String> = list.iter().map(|s| s.to_string()).collect();
+        State { queue: list.clone(), list, index: Some(index), ..State::new(0) }
+    }
+
+    #[test]
+    fn removing_songs_keeps_the_queue_in_step() {
+        let mut s = playing(&["a", "b", "c", "d"], 2);
+        s.drop_song(0);
+        assert_eq!((s.queue.join(""), s.index), ("bcd".into(), Some(1)));
+        // The playing song stays queued, so Next still goes to the one after it.
+        s.drop_song(1);
+        assert_eq!((s.list.join(""), s.queue.join(""), s.index), ("bd".into(), "bcd".into(), Some(1)));
+        s.drop_song(1);
+        assert_eq!((s.list.join(""), s.queue.join(""), s.index), ("b".into(), "bc".into(), Some(1)));
+        s.drop_song(0);
+        assert_eq!((s.list.join(""), s.queue.join(""), s.index), ("".into(), "c".into(), Some(0)));
+    }
+
+    #[test]
+    fn removing_songs_updates_a_shuffled_queue() {
+        let mut s = playing(&["a", "b", "c"], 0);
+        s.shuffle = true;
+        s.original = s.list.clone();
+        s.queue = ["b", "c", "a"].map(String::from).to_vec();
+        s.drop_song(0);
+        // "a" was queued last and isn't playing, so it goes; "b" is playing.
+        assert_eq!((s.queue.join(""), s.original.join(""), s.index), ("bc".into(), "bc".into(), Some(0)));
+        // The playing song is kept, so that turning shuffle off can find it.
+        s.drop_song(0);
+        assert_eq!((s.queue.join(""), s.original.join(""), s.index), ("bc".into(), "bc".into(), Some(0)));
+    }
+
+    #[test]
+    fn removing_from_another_list_leaves_the_queue_alone() {
+        let mut s = playing(&["a", "b"], 0);
+        s.list = ["x", "a"].map(String::from).to_vec();
+        s.drop_song(1);
+        assert_eq!((s.queue.join(""), s.index), ("ab".into(), Some(0)));
+    }
+
+    #[test]
+    fn library_changes_show_on_the_open_list() {
+        let mut s = playing(&["a"], 0);
+        s.view = View::Liked;
+        s.apply_saved("b", true);
+        assert_eq!(s.list.join(""), "ba");
+        s.apply_saved("b", false);
+        assert_eq!(s.list.join(""), "a");
+        s.albums = Some(vec!["spotify:album:old".into()]);
+        s.apply_saved("spotify:album:new", true);
+        assert_eq!(s.albums.as_ref().unwrap()[0], "spotify:album:new");
+        s.apply_saved("spotify:album:new", false);
+        assert_eq!(s.albums.as_ref().unwrap().len(), 1);
     }
 
     #[test]

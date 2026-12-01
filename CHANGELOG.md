@@ -4,6 +4,16 @@ All notable changes to Spoty are listed here, newest first. Planned work is in [
 
 ## [Unreleased]
 
+## [1.5.0] - 2026-12-01
+
+### Added
+
+- **Add songs to playlists:** use the **+** on a song row or in the player bar, or right-click a song. Spoty says so if the song is already on that playlist.
+- **Remove songs** from your own playlists, from the same menu.
+- **Liked Songs:** a heart in the player bar and a menu item on every song to like or unlike it.
+- **Manage playlists:** create one with **+ New** or while adding a song, and right-click one to rename or delete it, or to remove someone else's from your library.
+- **Save albums and follow artists** with the button on their page, or undo it from the sidebar's right-click menu.
+
 ## [1.4.0] - 2026-11-02
 
 ### Added
@@ -76,6 +86,7 @@ These shaped 0.1.0 but were never released separately:
 - Two copies of Spoty could start two Soloist players and break playback; now only one can run.
 - The Task Manager icon was missing in builds made before the icon was embedded.
 
-[Unreleased]: https://github.com/ladroxd/spoty/compare/v1.4.0...HEAD
+[Unreleased]: https://github.com/ladroxd/spoty/compare/v1.5.0...HEAD
+[1.5.0]: https://github.com/ladroxd/spoty/compare/v1.4.0...v1.5.0
 [1.4.0]: https://github.com/ladroxd/spoty/compare/v0.1.0...v1.4.0
 [0.1.0]: https://github.com/ladroxd/spoty/releases/tag/v0.1.0

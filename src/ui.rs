@@ -22,6 +22,8 @@ const NAV2_H: f32 = 40.0;
 /// Most thumbnails kept in memory (about 4 KB each); the least recently seen go first.
 /// More than fit on a 4K screen at once, so rows on screen are never thrown out.
 const MAX_THUMBS: usize = 100;
+/// How long the message about a library change stays up.
+const NOTICE_SECS: u64 = 5;
 /// The size thumbnails are drawn at, in points.
 const THUMB_SIZE: f32 = 32.0;
 
@@ -39,7 +41,17 @@ enum LibTab {
     Artists,
 }
 
+/// A question about a playlist, while its window is open.
+enum Dialog {
+    /// Naming a new playlist, which may get a first song.
+    New { name: String, song: Option<String> },
+    Rename { uri: String, name: String },
+    /// Confirming a delete, or leaving someone else's playlist.
+    Remove { uri: String, name: String, mine: bool },
+}
+
 pub struct App {
+    dialog: Option<Dialog>,
     tx: UnboundedSender<Cmd>,
     state: Arc<Mutex<State>>,
     query: String,
@@ -77,6 +89,7 @@ impl App {
         style(&ctx);
         let (tx, state) = engine::start(ctx);
         App {
+            dialog: None,
             tx,
             state,
             query: String::new(),
@@ -223,6 +236,7 @@ impl egui_software_backend::App for App {
         self.setup_window(ui.ctx());
         self.prefs_window(ui.ctx(), &s);
         self.about_window(ui.ctx());
+        self.playlist_dialog(ui.ctx());
         if s.audio == Audio::Pairing && !self.pairing_hidden {
             self.pairing_card(ui.ctx());
         }
@@ -288,6 +302,11 @@ impl App {
                 if let Some(e) = &s.error {
                     ui.label(RichText::new(e).color(Color32::from_rgb(240, 110, 110)).small())
                         .on_hover_text(e);
+                } else if let Some((text, at)) = &s.notice
+                    && let Some(left) = std::time::Duration::from_secs(NOTICE_SECS).checked_sub(at.elapsed())
+                {
+                    ui.add(egui::Label::new(RichText::new(text).color(ACCENT).small()).truncate());
+                    ui.ctx().request_repaint_after(left);
                 }
             });
         });
@@ -345,6 +364,11 @@ impl App {
                         self.owner = owner;
                     }
                 }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui.small_button("+ New").on_hover_text("New playlist").clicked() {
+                        self.dialog = Some(Dialog::New { name: String::new(), song: None });
+                    }
+                });
             });
         }
         ui.add_space(4.0);
@@ -356,6 +380,7 @@ impl App {
         match self.lib_tab {
             LibTab::Playlists => {
                 let mut want_thumbs = Vec::new();
+                let mut ask = None;
                 let mut order = pinned_first(s.playlists.iter().map(|p| p.uri.as_str()), &self.pins);
                 match self.owner {
                     Owner::All => {}
@@ -380,9 +405,22 @@ impl App {
                         if r.clicked() {
                             self.send(Cmd::OpenPlaylist(p.uri.clone()));
                         }
-                        pin_menu(&r, &p.uri, pinned, &mut toggle_pin);
+                        row_menu(&r, &p.uri, pinned, &mut toggle_pin, |ui| {
+                            if p.mine && ui.button("Rename…").clicked() {
+                                ask = Some(Dialog::Rename { uri: p.uri.clone(), name: p.name.clone() });
+                                ui.close();
+                            }
+                            let label = if p.mine { "Delete…" } else { "Remove from library…" };
+                            if ui.button(label).clicked() {
+                                ask = Some(Dialog::Remove { uri: p.uri.clone(), name: p.name.clone(), mine: p.mine });
+                                ui.close();
+                            }
+                        });
                     }
                 });
+                if ask.is_some() {
+                    self.dialog = ask;
+                }
                 self.request_thumbs(ui, want_thumbs);
             }
             LibTab::Albums => {
@@ -416,7 +454,12 @@ impl App {
                         if r.clicked() {
                             self.send(Cmd::OpenAlbum(uri.clone()));
                         }
-                        pin_menu(&r, uri, pinned, &mut toggle_pin);
+                        row_menu(&r, uri, pinned, &mut toggle_pin, |ui| {
+                            if ui.button("Remove from library").clicked() {
+                                self.send(Cmd::SetSaved(uri.clone(), false));
+                                ui.close();
+                            }
+                        });
                     }
                 });
                 self.request_thumbs(ui, want_thumbs);
@@ -448,7 +491,12 @@ impl App {
                         if r.clicked() {
                             self.send(Cmd::OpenArtist(uri.clone()));
                         }
-                        pin_menu(&r, uri, pinned, &mut toggle_pin);
+                        row_menu(&r, uri, pinned, &mut toggle_pin, |ui| {
+                            if ui.button("Unfollow").clicked() {
+                                self.send(Cmd::SetSaved(uri.clone(), false));
+                                ui.close();
+                            }
+                        });
                     }
                 });
             }
@@ -497,6 +545,9 @@ impl App {
             if s.view.sortable_uri().is_some() {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| self.sort_menu(ui, s));
             }
+            if let View::Artist(uri) | View::Album(uri) = &s.view {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| self.save_button(ui, s, uri));
+            }
         });
         ui.add_space(4.0);
         self.tabs(ui, s);
@@ -518,6 +569,147 @@ impl App {
             self.release_rows(ui, s, &mut want_thumbs);
         }
         self.request_thumbs(ui, want_thumbs);
+    }
+
+    /// Whether something is liked, saved or followed. Asks, and returns `None`, if unknown.
+    fn is_saved(&self, s: &State, uri: &str) -> Option<bool> {
+        let saved = s.saved.get(uri).copied();
+        if saved.is_none() {
+            self.send(Cmd::NeedSaved(uri.to_string()));
+        }
+        saved
+    }
+
+    /// Save on an album's page, Follow on an artist's.
+    fn save_button(&self, ui: &mut egui::Ui, s: &State, uri: &str) {
+        let saved = self.is_saved(s, uri);
+        let on = saved == Some(true);
+        let label = match (matches!(s.view, View::Artist(_)), on) {
+            (true, true) => "✔ Following",
+            (true, false) => "Follow",
+            (false, true) => "✔ Saved",
+            (false, false) => "Save to library",
+        };
+        let button = egui::Button::selectable(on, label).frame_when_inactive(true).corner_radius(12);
+        if ui.add_enabled(saved.is_some(), button).clicked() {
+            self.send(Cmd::SetSaved(uri.to_string(), !on));
+        }
+    }
+
+    /// The menu of things to do with a song: its playlists and Liked Songs.
+    fn song_menu(&mut self, ui: &mut egui::Ui, s: &State, uri: &str) {
+        ui.menu_button("Add to playlist", |ui| {
+            if ui.button("New playlist…").clicked() {
+                self.dialog = Some(Dialog::New { name: String::new(), song: Some(uri.to_string()) });
+                ui.close();
+            }
+            ui.separator();
+            egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
+                ui.set_max_width(260.0);
+                for p in s.playlists.iter().filter(|p| p.mine) {
+                    if ui.add(egui::Button::new(&p.name).truncate()).clicked() {
+                        self.send(Cmd::AddToPlaylist(p.uri.clone(), uri.to_string()));
+                        ui.close();
+                    }
+                }
+            });
+        });
+        // Everything on the Liked Songs page is liked; elsewhere it has to be asked.
+        let liked = if s.view == View::Liked && s.list.iter().any(|u| u == uri) {
+            Some(s.saved.get(uri).copied().unwrap_or(true))
+        } else {
+            self.is_saved(s, uri)
+        };
+        let label = if liked == Some(true) { "Remove from Liked Songs" } else { "Save to Liked Songs" };
+        if ui.add_enabled(liked.is_some(), egui::Button::new(label)).clicked() {
+            self.send(Cmd::SetSaved(uri.to_string(), liked != Some(true)));
+            ui.close();
+        }
+    }
+
+    /// A song row's menu: the song's own, plus what can be done with its place on this list.
+    fn row_song_menu(&mut self, ui: &mut egui::Ui, s: &State, i: usize, reorder: bool, action: &mut Option<Cmd>) {
+        let uri = &s.list[i];
+        self.song_menu(ui, s, uri);
+        let own = matches!(&s.view, View::Playlist(open) if s.playlists.iter().any(|p| p.mine && p.uri == *open));
+        if own && !s.loading && ui.button("Remove from this playlist").clicked() {
+            *action = Some(Cmd::RemoveSong(i, uri.clone()));
+            ui.close();
+        }
+        if reorder {
+            ui.separator();
+            if ui.button("Move to top").clicked() {
+                *action = Some(Cmd::MoveSong(i, 0));
+                ui.close();
+            }
+            if ui.button("Move to bottom").clicked() {
+                *action = Some(Cmd::MoveSong(i, s.list.len()));
+                ui.close();
+            }
+        }
+    }
+
+    fn playlist_dialog(&mut self, ctx: &egui::Context) {
+        let Some(dialog) = self.dialog.as_mut() else { return };
+        let title = match dialog {
+            Dialog::New { .. } => "New playlist",
+            Dialog::Rename { .. } => "Rename playlist",
+            Dialog::Remove { mine: true, .. } => "Delete playlist",
+            Dialog::Remove { .. } => "Remove playlist",
+        };
+        let mut open = true;
+        let (mut confirm, mut cancel) = (false, false);
+        egui::Window::new(title)
+            .id(egui::Id::new("playlist-dialog"))
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .default_width(340.0)
+            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+            .show(ctx, |ui| {
+                let (button, ready) = match dialog {
+                    Dialog::New { name, .. } | Dialog::Rename { name, .. } => {
+                        let edit = egui::TextEdit::singleline(name).hint_text("Playlist name").char_limit(100).desired_width(320.0);
+                        let r = ui.add(edit);
+                        let ready = !name.trim().is_empty();
+                        if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                            confirm = ready;
+                        } else if ui.memory(|m| m.focused().is_none()) {
+                            r.request_focus();
+                        }
+                        (if title == "New playlist" { "Create" } else { "Rename" }, ready)
+                    }
+                    Dialog::Remove { name, mine, .. } => {
+                        let (question, button) = if *mine {
+                            (format!("Delete “{name}” from your Spotify library?"), "Delete")
+                        } else {
+                            (format!("Remove “{name}” from your library?"), "Remove")
+                        };
+                        ui.label(question);
+                        (button, true)
+                    }
+                };
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    if ui.add_enabled(ready, egui::Button::new(RichText::new(button).color(BG)).fill(ACCENT)).clicked() {
+                        confirm = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        cancel = true;
+                    }
+                });
+                cancel |= ui.input(|i| i.key_pressed(Key::Escape));
+            });
+        if confirm {
+            match self.dialog.take() {
+                Some(Dialog::New { name, song }) => self.send(Cmd::CreatePlaylist(name.trim().to_string(), song)),
+                Some(Dialog::Rename { uri, name }) => self.send(Cmd::RenamePlaylist(uri, name.trim().to_string())),
+                Some(Dialog::Remove { uri, .. }) => self.send(Cmd::RemovePlaylist(uri)),
+                None => {}
+            }
+        } else if !open || cancel {
+            self.dialog = None;
+        }
     }
 
     /// Asks for thumbnails at the pixel size they'll be drawn at on this screen.
@@ -601,14 +793,15 @@ impl App {
             for i in rows {
                 let uri = &s.list[i];
                 let lifted = self.dragging == Some(i);
-                match track_row(ui, i, s.details.get(uri), playing_uri == Some(uri.as_str()), reorder, lifted) {
+                let row = track_row(ui, i, s.details.get(uri), playing_uri == Some(uri.as_str()), reorder, lifted);
+                row.row.context_menu(|ui| self.row_song_menu(ui, s, i, reorder, &mut action));
+                egui::Popup::menu(&row.more).show(|ui| self.row_song_menu(ui, s, i, reorder, &mut action));
+                match row.action {
                     RowAction::None => {}
                     RowAction::Play => action = Some(Cmd::Play(s.list.clone(), i)),
                     RowAction::Artist(id) => action = Some(Cmd::OpenArtist(library::artist_uri(id))),
                     RowAction::Album(id) => action = Some(Cmd::OpenAlbum(library::album_uri(id))),
                     RowAction::Grab => self.dragging = Some(i),
-                    RowAction::MoveToTop => action = Some(Cmd::MoveSong(i, 0)),
-                    RowAction::MoveToBottom => action = Some(Cmd::MoveSong(i, s.list.len())),
                 }
             }
             if let Some(from) = self.dragging {
@@ -679,7 +872,7 @@ impl App {
         let track = s.current();
         ui.horizontal_centered(|ui| {
             // Cover art and title.
-            let info_w = (ui.available_width() * 0.3).clamp(160.0, 320.0);
+            let info_w = (ui.available_width() * 0.3).clamp(200.0, 320.0);
             ui.allocate_ui_with_layout(Vec2::new(info_w, 64.0), Layout::left_to_right(Align::Center), |ui| {
                 let size = Vec2::splat(56.0);
                 match &self.art {
@@ -691,8 +884,11 @@ impl App {
                         ui.painter().rect_filled(r, 4, Color32::from_rgb(44, 44, 50));
                     }
                 }
-                ui.vertical(|ui| {
-                    ui.add_space(10.0);
+                // Room for the like and add buttons after the title.
+                let text_w = (ui.available_width() - 2.0 * (28.0 + ui.spacing().item_spacing.x)).max(40.0);
+                ui.allocate_ui_with_layout(Vec2::new(text_w, 64.0), Layout::top_down(Align::Min), |ui| {
+                    ui.set_width(text_w);
+                    ui.add_space(14.0);
                     if let Some(t) = track {
                         let title = ui.add(egui::Label::new(RichText::new(&t.name).strong()).truncate().sense(Sense::click()));
                         if let Some(id) = t.album_id
@@ -706,6 +902,20 @@ impl App {
                         }
                     }
                 });
+                if track.is_some()
+                    && let Some(uri) = s.current_uri()
+                {
+                    let liked = self.is_saved(s, uri);
+                    let tip = if liked == Some(true) { "Remove from Liked Songs" } else { "Save to Liked Songs" };
+                    let color = if liked == Some(true) { ACCENT } else { MUTED };
+                    if small_button(ui, "♥", color).on_hover_text(tip).clicked()
+                        && let Some(liked) = liked
+                    {
+                        self.send(Cmd::SetSaved(uri.to_string(), !liked));
+                    }
+                    let add = small_button(ui, "+", MUTED).on_hover_text("Add to playlist");
+                    egui::Popup::menu(&add).show(|ui| self.song_menu(ui, s, uri));
+                }
             });
 
             // Volume on the far right, transport in the middle.
@@ -1143,13 +1353,15 @@ fn no_matches(ui: &mut egui::Ui, empty: bool) {
     }
 }
 
-/// Right-click menu on a sidebar row.
-fn pin_menu(r: &egui::Response, uri: &str, pinned: bool, toggle: &mut Option<String>) {
+/// Right-click menu on a sidebar row: pinning, then whatever else `more` offers.
+fn row_menu(r: &egui::Response, uri: &str, pinned: bool, toggle: &mut Option<String>, more: impl FnOnce(&mut egui::Ui)) {
     r.context_menu(|ui| {
         if ui.button(if pinned { "Unpin" } else { "Pin to top" }).clicked() {
             *toggle = Some(uri.to_string());
             ui.close();
         }
+        ui.separator();
+        more(ui);
     });
 }
 
@@ -1238,8 +1450,14 @@ enum RowAction {
     Album(u128),
     /// Started dragging the song to a new place.
     Grab,
-    MoveToTop,
-    MoveToBottom,
+}
+
+/// A drawn song row: what was clicked, and the responses its menu hangs from.
+struct Row {
+    action: RowAction,
+    row: egui::Response,
+    /// The "+" button.
+    more: egui::Response,
 }
 
 /// Which gap between songs a dragged song would land in, given the pointer's height, the top of
@@ -1287,12 +1505,19 @@ fn artist_links(ui: &egui::Ui, id: egui::Id, rect: egui::Rect, artists: &[Artist
 }
 
 /// Draws one track row and reports what the user did with it.
-fn track_row(ui: &mut egui::Ui, i: usize, t: Option<&Track>, is_current: bool, reorder: bool, lifted: bool) -> RowAction {
+fn track_row(ui: &mut egui::Ui, i: usize, t: Option<&Track>, is_current: bool, reorder: bool, lifted: bool) -> Row {
     let w = ui.available_width();
     let (rect, r) = ui.allocate_exact_size(Vec2::new(w, ROW_H), Sense::click());
     // The play button sits just left of the title; added after the row so it takes the click.
     let btn_rect = egui::Rect::from_center_size(egui::pos2(rect.left() + 48.0, rect.center().y), Vec2::splat(26.0));
     let btn = ui.interact(btn_rect, r.id.with("play"), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+    let more_rect = egui::Rect::from_center_size(egui::pos2(rect.right() - 60.0, rect.center().y), Vec2::splat(24.0));
+    let more = ui
+        .interact(more_rect, r.id.with("more"), Sense::click())
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text("Add to playlist or Liked Songs");
+    let menu_open = egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&more));
+    let hovered = r.hovered() || btn.hovered() || more.hovered() || menu_open;
     let play = btn.clicked() || r.double_clicked();
     let mut action = if play { RowAction::Play } else { RowAction::None };
     // In a custom order the number makes room for a drag handle on the row under the pointer.
@@ -1302,24 +1527,14 @@ fn track_row(ui: &mut egui::Ui, i: usize, t: Option<&Track>, is_current: bool, r
         let handle_rect = egui::Rect::from_min_max(rect.left_top(), egui::pos2(rect.left() + 32.0, rect.bottom()));
         let handle = ui.interact(handle_rect, r.id.with("handle"), Sense::drag()).on_hover_cursor(egui::CursorIcon::Grab);
         handle_hovered = handle.hovered();
-        show_handle = r.hovered() || btn.hovered() || handle_hovered || lifted;
+        show_handle = hovered || handle_hovered || lifted;
         if handle.drag_started() {
             action = RowAction::Grab;
         }
-        r.context_menu(|ui| {
-            if ui.button("Move to top").clicked() {
-                action = RowAction::MoveToTop;
-                ui.close();
-            }
-            if ui.button("Move to bottom").clicked() {
-                action = RowAction::MoveToBottom;
-                ui.close();
-            }
-        });
     }
     if lifted {
         ui.painter().rect_filled(rect, 6, ACCENT.gamma_multiply(0.18));
-    } else if r.hovered() || btn.hovered() || handle_hovered {
+    } else if hovered || handle_hovered {
         ui.painter().rect_filled(rect, 6, Color32::from_rgb(38, 38, 44));
     }
     let p = ui.painter();
@@ -1332,6 +1547,10 @@ fn track_row(ui: &mut egui::Ui, i: usize, t: Option<&Track>, is_current: bool, r
     };
     p.circle_filled(btn_rect.center(), 12.0, fill);
     p.text(btn_rect.center() + Vec2::new(1.0, 0.0), Align2::CENTER_CENTER, "▶", FontId::proportional(11.0), fg);
+    if hovered {
+        let color = if more.hovered() || menu_open { ACCENT } else { Color32::WHITE };
+        p.text(more_rect.center(), Align2::CENTER_CENTER, "+", FontId::proportional(18.0), color);
+    }
     let text = if is_current { ACCENT } else { ui.visuals().strong_text_color() };
     let x = rect.left();
     if show_handle {
@@ -1353,7 +1572,7 @@ fn track_row(ui: &mut egui::Ui, i: usize, t: Option<&Track>, is_current: bool, r
         let bar = |y: f32, w: f32| egui::Rect::from_min_size(egui::pos2(x + 70.0, y), Vec2::new(w, 9.0));
         p.rect_filled(bar(rect.top() + 8.0, (w * 0.3).min(220.0)), 3, Color32::from_rgb(40, 40, 46));
         p.rect_filled(bar(rect.top() + 24.0, (w * 0.18).min(140.0)), 3, Color32::from_rgb(36, 36, 41));
-        return action;
+        return Row { action, row: r, more };
     };
     p.text(egui::pos2(rect.right() - 10.0, rect.center().y), Align2::RIGHT_CENTER, clock(t.duration_ms), FontId::proportional(12.0), MUTED);
 
@@ -1375,7 +1594,7 @@ fn track_row(ui: &mut egui::Ui, i: usize, t: Option<&Track>, is_current: bool, r
             action = RowAction::Album(id);
         }
     }
-    action
+    Row { action, row: r, more }
 }
 
 fn count_label(count: usize, tab: Tab) -> String {
@@ -1414,6 +1633,16 @@ fn icon_button(ui: &mut egui::Ui, icon: &str, size: f32, primary: bool) -> egui:
     };
     ui.painter().circle_filled(rect.center(), size / 2.0, fill);
     ui.painter().text(rect.center(), Align2::CENTER_CENTER, icon, FontId::proportional(size * 0.45), fg);
+    r.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// A small round button beside the playing song.
+fn small_button(ui: &mut egui::Ui, icon: &str, color: Color32) -> egui::Response {
+    let (rect, r) = ui.allocate_exact_size(Vec2::splat(28.0), Sense::click());
+    if r.hovered() {
+        ui.painter().circle_filled(rect.center(), 14.0, Color32::from_rgb(44, 44, 50));
+    }
+    ui.painter().text(rect.center(), Align2::CENTER_CENTER, icon, FontId::proportional(17.0), color);
     r.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
